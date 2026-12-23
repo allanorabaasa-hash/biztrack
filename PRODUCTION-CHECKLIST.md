@@ -25,11 +25,12 @@ Everything the code can do is done. These are the steps only you can do: account
 - [ ] Free projects **pause after a week with no activity** and have **no automatic backups**. Before real customers depend on it, upgrade to **Pro** (about $25/month, daily backups).
 - [ ] Until then, back up weekly: Database → Backups, or run `pg_dump` with the connection string from Project Settings → Database.
 
-## 2. Payments (Relworx)
-- [ ] Relworx enables API access on account `RELACEBE4C6D9` (requested by WhatsApp)
-- [ ] KYC approved: business registration documents uploaded
-- [ ] Test: pay UGX 5,000 for Basic from your own number; the plan unlocks within seconds
-- [ ] If it took 15 seconds or more, check Edge Functions → payments → Logs for `401` (webhook signature). If you see one, retype the webhook URL in Relworx by hand.
+## 2. Payments (DPO Pay)
+- [ ] DPO Pay merchant account approved, with mobile money enabled for Uganda (MTN and Airtel)
+- [ ] Service created in DPO; `DPO_COMPANY_TOKEN` and `DPO_SERVICE_TYPE` added as Supabase secrets
+- [ ] `payments` function redeployed with the DPO code, JWT verification **off**
+- [ ] Test: pay UGX 5,000 for Basic from an MTN number and from an Airtel number; the plan unlocks within seconds
+- [ ] If a charge says the operator is unknown, get the exact MNO names from DPO and set `DPO_MNO_MTN` / `DPO_MNO_AIRTEL`
 
 ## 3. ⚠️ Decide: payments inside the Play Store app
 
@@ -41,7 +42,7 @@ Options (to decide before submitting):
 3. **Wait** until Google's billing choice reaches Uganda, then keep mobile money in the app.
 
 ## 4. Legal and business
-- [ ] Register a business name with URSB (needed for Relworx KYC anyway)
+- [ ] Register a business name with URSB (needed for DPO Pay KYC anyway)
 - [ ] Register with the Personal Data Protection Office (PDPO) as a data collector/processor
 - [ ] Read `privacy.html` and `terms.html` and confirm they're right for you. They use `orallan19@gmail.com` as the contact. Change it in all three pages if you create a support email.
 - [ ] Get a TIN from URA once you start earning
@@ -85,7 +86,7 @@ Options (to decide before submitting):
 - [ ] Profile: change name, username and photo; it shows in the menu and survives logging in again
 - [ ] Delete account (use a test account): everything is gone, and logging in again fails
 - [ ] Trial ended: banner shows Pay and Export, records can be viewed but not changed
-- [ ] Payment (once Relworx is live): Pro unlocks for 30 days; a declined payment unlocks nothing
+- [ ] Payment (once DPO Pay is live): Pro unlocks for 30 days; a declined payment unlocks nothing
 
 ---
 
@@ -138,7 +139,7 @@ Made in Uganda.
 
 **Do you provide a way for users to request deletion?** Yes, in the app and at the account deletion URL.
 
-**Data shared with third parties:** None. Supabase and Relworx are service providers acting for you, which Play doesn't count as "sharing".
+**Data shared with third parties:** None. Supabase and DPO Pay are service providers acting for you, which Play doesn't count as "sharing".
 
 | Data type (Play category) | Collected | Required? | Purposes |
 | --- | --- | --- | --- |

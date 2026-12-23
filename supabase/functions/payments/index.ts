@@ -1,21 +1,24 @@
-// BizTrack payments: automatic MTN / Airtel mobile money via Relworx.
+// BizTrack payments: automatic MTN / Airtel mobile money via DPO Pay.
 //
 // Routes (one function so it can be deployed from the Supabase dashboard):
-//   POST /functions/v1/payments            app calls, signed-in user required
-//        { action: "create", plan, phone }  start a payment (PIN prompt)
-//        { action: "status", reference }    check one payment
-//        { action: "list" }                 the user's recent payments
-//   POST /functions/v1/payments/webhook    Relworx calls this when a payment finishes
+//   POST /functions/v1/payments               app calls, signed-in user required
+//        { action: "create", plan, phone }     start a payment (PIN prompt)
+//        { action: "status", reference }       check one payment
+//        { action: "list" }                    the user's recent payments
+//   POST /functions/v1/payments/dpo-callback  DPO Pay calls this when a payment finishes
+//                                             (optional: the app also checks DPO itself)
 //
-// Deploy with JWT verification OFF (Relworx has no Supabase token).
+// Deploy with JWT verification OFF (DPO has no Supabase token).
 // The app routes check the user's token themselves.
 //
 // Secrets (Supabase > Edge Functions > Secrets):
-//   RELWORX_API_KEY       API key from Relworx > API Keys
-//   RELWORX_ACCOUNT_NO    business account number, e.g. REL...
-//   RELWORX_WEBHOOK_KEY   webhook key from Relworx > Business Accounts > View > Settings
-//   RELWORX_WEBHOOK_URL   optional: only if the webhook URL entered in Relworx is
-//                         NOT https://<project>.supabase.co/functions/v1/payments/webhook
+//   DPO_COMPANY_TOKEN     Company Token from your DPO Pay account (UUID)
+//   DPO_SERVICE_TYPE      Service Type ID of the service created in your DPO account
+//   DPO_MNO_MTN           optional, default MTNmobileMoney
+//   DPO_MNO_AIRTEL        optional, default AirtelMobiquity_USSD
+//                         (the exact names come from DPO's GetMobilePaymentOptions;
+//                          ask DPO support if a charge says the MNO is unknown)
+//   DPO_API_URL           optional, default https://secure.3gdirectpay.com/API/v6/
 // SUPABASE_URL, SUPABASE_ANON_KEY and SUPABASE_SERVICE_ROLE_KEY are provided by Supabase.
 
 import { createClient, SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.56.0";
@@ -32,7 +35,7 @@ const CURRENCY = "UGX";
 const PROVIDER_CHECK_INTERVAL_MS = 15_000;
 // A new payment is blocked while another is this fresh and still pending.
 const IN_PROGRESS_WINDOW_MS = 3 * 60_000;
-// Relworx allows 5 requests per 10 minutes per phone number.
+// Limit attempts so a phone number is not spammed with prompts.
 const MAX_CREATES_PER_10_MIN = 5;
 
 const allowedOrigins = [
@@ -88,139 +91,166 @@ const env = (name: string) => {
   return value;
 };
 
-// The webhook URL entered in Relworx. It is part of the signature, so it must
-// match exactly. By default it is built from this project's own address.
-const webhookUrl = () => {
-  const override = (Deno.env.get("RELWORX_WEBHOOK_URL") || "")
-    .replace(/[\s\u200B-\u200D\uFEFF]/g, "");
-  if (override) return override;
-  return `${env("SUPABASE_URL").replace(/\/+$/, "")}/functions/v1/payments/webhook`;
-};
-
-const relworxHeaders = () => ({
-  "Content-Type": "application/json",
-  Accept: "application/vnd.relworx.v2",
-  Authorization: `Bearer ${env("RELWORX_API_KEY")}`,
-});
-
-const normaliseStatus = (value: unknown): ProviderStatus["status"] => {
-  const text = String(value || "").toLowerCase();
-  if (text === "success" || text === "successful") return "success";
-  if (text === "failed" || text === "failure" || text === "cancelled" || text === "expired")
-    return "failed";
-  return "pending";
-};
-
 const hex = (buffer: ArrayBuffer) =>
   Array.from(new Uint8Array(buffer), (b) => b.toString(16).padStart(2, "0")).join("");
 
-const timingSafeEqual = (a: string, b: string) => {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
+// ---------------------------------------------------------------------------
+// DPO Pay (Network International). XML API, three calls:
+//   createToken        -> TransToken for this order
+//   ChargeTokenMobile  -> DPO pushes the PIN prompt to the customer's phone
+//   verifyToken        -> the real outcome (the only thing that unlocks a plan)
+// ---------------------------------------------------------------------------
+const xmlEscape = (value: string) =>
+  value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+
+// First <Tag>value</Tag> in an XML string ("" when missing).
+const xmlTag = (xml: string, tag: string) => {
+  const match = xml.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, "i"));
+  return match ? match[1].trim().replace(/^<!\[CDATA\[([\s\S]*?)\]\]>$/, "$1") : "";
 };
 
-const relworx: PaymentProvider = {
-  name: "relworx",
+const dpoUrl = () => Deno.env.get("DPO_API_URL") || "https://secure.3gdirectpay.com/API/v6/";
+
+const dpoCall = async (request: string, inner: string) => {
+  const response = await fetch(dpoUrl(), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/xml; charset=utf-8",
+      Accept: "application/xml",
+    },
+    body:
+      `<?xml version="1.0" encoding="utf-8"?><API3G>` +
+      `<CompanyToken>${xmlEscape(env("DPO_COMPANY_TOKEN"))}</CompanyToken>` +
+      `<Request>${request}</Request>${inner}</API3G>`,
+  });
+  const xml = await response.text();
+  if (!response.ok) console.error("DPO HTTP", response.status, xml.slice(0, 300));
+  return xml;
+};
+
+// MTN and Airtel Uganda numbers by prefix (same rule as the app).
+const dpoMno = (msisdn: string) => {
+  const local = msisdn.replace(/\D/g, "").replace(/^256/, "");
+  if (/^7[678]/.test(local) || /^39/.test(local))
+    return { network: "MTN", mno: Deno.env.get("DPO_MNO_MTN") || "MTNmobileMoney" };
+  if (/^7[045]/.test(local) || /^20/.test(local))
+    return { network: "Airtel", mno: Deno.env.get("DPO_MNO_AIRTEL") || "AirtelMobiquity_USSD" };
+  return null;
+};
+
+const dpoDate = (d = new Date()) => {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}/${p(d.getUTCMonth() + 1)}/${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+};
+
+const dpo: PaymentProvider = {
+  name: "dpo",
 
   async requestPayment({ reference, msisdn, amount, description }) {
-    const response = await fetch(
-      "https://payments.relworx.com/api/mobile-money/request-payment",
-      {
-        method: "POST",
-        headers: relworxHeaders(),
-        body: JSON.stringify({
-          account_no: env("RELWORX_ACCOUNT_NO"),
-          reference,
-          msisdn,
-          currency: CURRENCY,
-          amount,
-          description,
-        }),
-      },
+    const operator = dpoMno(msisdn);
+    if (!operator)
+      return { ok: false, message: "Enter an MTN or Airtel Uganda number, e.g. 0772 123 456." };
+
+    // 1. Create the order. PTL 1 hour: the customer must approve within that time.
+    const created = await dpoCall(
+      "createToken",
+      `<Transaction>` +
+        `<PaymentAmount>${amount}</PaymentAmount>` +
+        `<PaymentCurrency>${CURRENCY}</PaymentCurrency>` +
+        `<CompanyRef>${xmlEscape(reference)}</CompanyRef>` +
+        `<CompanyRefUnique>1</CompanyRefUnique>` +
+        `<PTL>1</PTL><PTLtype>hours</PTLtype>` +
+        `</Transaction>` +
+        `<Services><Service>` +
+        `<ServiceType>${xmlEscape(env("DPO_SERVICE_TYPE"))}</ServiceType>` +
+        `<ServiceDescription>${xmlEscape(description)}</ServiceDescription>` +
+        `<ServiceDate>${dpoDate()}</ServiceDate>` +
+        `</Service></Services>`,
     );
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok || body.success !== true) {
+    const token = xmlTag(created, "TransToken");
+    if (xmlTag(created, "Result") !== "000" || !token) {
+      console.error("DPO createToken failed", created.slice(0, 500));
       return {
         ok: false,
-        message: String(body.message || body.error || `Payment provider error (${response.status}).`),
+        message: xmlTag(created, "ResultExplanation") || "The payment service could not start the payment.",
+      };
+    }
+
+    // 2. Ask DPO to push the PIN prompt to the customer's phone.
+    const charged = await dpoCall(
+      "ChargeTokenMobile",
+      `<TransactionToken>${xmlEscape(token)}</TransactionToken>` +
+        `<PhoneNumber>${msisdn.replace(/\D/g, "")}</PhoneNumber>` +
+        `<MNO>${xmlEscape(operator.mno)}</MNO>` +
+        `<MNOcountry>uganda</MNOcountry>`,
+    );
+    const code = xmlTag(charged, "StatusCode") || xmlTag(charged, "Code");
+    if (code !== "130" && code !== "001") {
+      console.error("DPO ChargeTokenMobile failed", charged.slice(0, 500));
+      return {
+        ok: false,
+        message:
+          xmlTag(charged, "ResultExplanation") ||
+          xmlTag(charged, "Explanation") ||
+          "The payment request could not be sent to your phone.",
       };
     }
     return {
       ok: true,
-      providerReference: body.internal_reference ? String(body.internal_reference) : undefined,
-      message: String(body.message || "Request payment in progress."),
+      providerReference: token,
+      message: xmlTag(charged, "instructions") || "Check your phone and enter your PIN.",
     };
   },
 
   async checkStatus(providerReference) {
-    const url = new URL("https://payments.relworx.com/api/mobile-money/check-request-status");
-    url.searchParams.set("internal_reference", providerReference);
-    url.searchParams.set("account_no", env("RELWORX_ACCOUNT_NO"));
-    const response = await fetch(url, { headers: relworxHeaders() });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      // Unknown or provider trouble: treat as still pending, never as paid.
-      return { status: "pending", message: String(body.message || response.status) };
-    }
-    return {
-      status: normaliseStatus(body.request_status || body.status),
-      providerReference: body.internal_reference ? String(body.internal_reference) : providerReference,
-      providerTransactionId: body.provider_transaction_id
-        ? String(body.provider_transaction_id)
-        : undefined,
-      network: body.provider ? String(body.provider) : undefined,
-      amount: body.amount !== undefined ? Number(body.amount) : undefined,
-      currency: body.currency ? String(body.currency) : undefined,
-      charge: body.charge !== undefined ? Number(body.charge) : undefined,
-      message: body.message ? String(body.message) : undefined,
+    const xml = await dpoCall(
+      "verifyToken",
+      `<TransactionToken>${xmlEscape(providerReference)}</TransactionToken>`,
+    );
+    const code = xmlTag(xml, "Result") || xmlTag(xml, "Code");
+    const message = xmlTag(xml, "ResultExplanation") || xmlTag(xml, "Explanation") || undefined;
+    const amount = xmlTag(xml, "TransactionAmount");
+    const base = {
+      providerReference,
+      providerTransactionId: xmlTag(xml, "TransactionApproval") || xmlTag(xml, "TransactionRef") || undefined,
+      network: xmlTag(xml, "CardType") || undefined,
+      amount: amount ? Number(amount.replace(/,/g, "")) : undefined,
+      currency: xmlTag(xml, "TransactionCurrency") || undefined,
+      message,
     };
+    if (code === "000") return { status: "success", ...base };
+    // Declined, expired, cancelled, or paid the wrong amount.
+    if (["901", "903", "904", "002"].includes(code)) return { status: "failed", ...base };
+    // 900 = not paid yet; anything else (including network trouble) stays pending, never paid.
+    return { status: "pending", ...base };
   },
 
-  // Relworx-Signature: t=<timestamp>,v=<hex hmac-sha256>
-  // Signed string: webhook URL + timestamp + (key + value) for
-  // customer_reference, internal_reference, status in alphabetical order.
-  async verifyWebhook(req, rawBody) {
-    const header = req.headers.get("Relworx-Signature") || "";
-    const parts = Object.fromEntries(
-      header.split(",").map((part) => {
-        const [key, ...rest] = part.trim().split("=");
-        return [key, rest.join("=")];
-      }),
-    );
-    const timestamp = parts.t;
-    const signature = (parts.v || "").toLowerCase();
-    if (!timestamp || !signature) return null;
-
-    let payload: Record<string, unknown>;
-    try {
-      payload = JSON.parse(rawBody);
-    } catch {
-      payload = Object.fromEntries(new URLSearchParams(rawBody));
-    }
-    const signed = ["customer_reference", "internal_reference", "status"]
-      .map((key) => `${key}${payload[key] ?? ""}`)
-      .join("");
-    const key = await crypto.subtle.importKey(
-      "raw",
-      new TextEncoder().encode(env("RELWORX_WEBHOOK_KEY")),
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["sign"],
-    );
-    const expected = hex(
-      await crypto.subtle.sign(
-        "HMAC",
-        key,
-        new TextEncoder().encode(`${webhookUrl()}${timestamp}${signed}`),
-      ),
-    );
-    return timingSafeEqual(expected, signature) ? payload : null;
+  // DPO's own notification carries no signature, so it is never trusted: the
+  // handler only uses it to find the payment, then verifyToken decides.
+  async verifyWebhook(_req, rawBody) {
+    const params = new URLSearchParams(rawBody);
+    const ref =
+      xmlTag(rawBody, "CompanyRef") ||
+      params.get("CompanyRef") ||
+      params.get("companyRef") ||
+      "";
+    const token =
+      xmlTag(rawBody, "TransactionToken") ||
+      xmlTag(rawBody, "TransID") ||
+      params.get("TransactionToken") ||
+      params.get("TransID") ||
+      "";
+    if (!ref && !token) return null;
+    return { customer_reference: ref, internal_reference: token };
   },
 };
 
-const PROVIDER: PaymentProvider = relworx;
+const PROVIDER: PaymentProvider = dpo;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -237,7 +267,7 @@ const normaliseUgandaPhone = (input: unknown) => {
 
 const makeReference = () => {
   const bytes = crypto.getRandomValues(new Uint8Array(10));
-  return `BT${hex(bytes.buffer)}`; // 22 characters, within Relworx's 8-36
+  return `BT${hex(bytes.buffer)}`; // 22 characters
 };
 
 const accessSummary = async (admin: SupabaseClient, userId: string) => {
@@ -261,6 +291,7 @@ type PaymentRow = {
   amount: number;
   currency: string;
   reference: string;
+  provider?: string | null;
   provider_reference: string | null;
   failure_reason: string | null;
   last_checked_at: string | null;
@@ -273,6 +304,20 @@ type PaymentRow = {
 // the app polling, or on next login.
 const reconcile = async (admin: SupabaseClient, payment: PaymentRow) => {
   if (payment.status === "verified") return payment.status;
+  // Payments started under the old provider (Relworx) can no longer be checked.
+  if (payment.provider && payment.provider !== PROVIDER.name) {
+    if (payment.status === "pending")
+      await admin
+        .from("biztrack_payments")
+        .update({
+          status: "failed",
+          failure_reason: "This payment option was retired. Please pay again.",
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", payment.id)
+        .eq("status", "pending");
+    return payment.status === "pending" ? "failed" : payment.status;
+  }
   const lookup = payment.provider_reference || payment.reference;
   const result = await PROVIDER.checkStatus(lookup);
   await admin
@@ -337,11 +382,11 @@ const publicPayment = (p: PaymentRow) => ({
 // Handlers
 // ---------------------------------------------------------------------------
 
-const handleWebhook = async (req: Request, admin: SupabaseClient) => {
+const handleWebhook = async (req: Request, admin: SupabaseClient, provider: PaymentProvider) => {
   const rawBody = await req.text();
   let payload: Record<string, unknown> | null;
   try {
-    payload = await PROVIDER.verifyWebhook(req, rawBody);
+    payload = await provider.verifyWebhook(req, rawBody);
   } catch (error) {
     console.error("Webhook verification error", error);
     return json({ error: "Webhook not configured." }, 500);
@@ -349,12 +394,18 @@ const handleWebhook = async (req: Request, admin: SupabaseClient) => {
   if (!payload) return json({ error: "Invalid signature." }, 401);
 
   const reference = String(payload.customer_reference || "");
-  const { data: payment } = await admin
-    .from("biztrack_payments")
-    .select("*")
-    .eq("reference", reference)
-    .maybeSingle();
-  // Unknown reference: acknowledge so Relworx stops retrying.
+  const providerRef = String(payload.internal_reference || "");
+  let { data: payment } = reference
+    ? await admin.from("biztrack_payments").select("*").eq("reference", reference).maybeSingle()
+    : { data: null };
+  // DPO may only send its own token; match on that instead.
+  if (!payment && providerRef)
+    ({ data: payment } = await admin
+      .from("biztrack_payments")
+      .select("*")
+      .eq("provider_reference", providerRef)
+      .maybeSingle());
+  // Unknown reference: acknowledge so DPO stops retrying.
   if (!payment) return json({ received: true }, 200);
 
   if (!payment.provider_reference && payload.internal_reference) {
@@ -371,7 +422,7 @@ const handleWebhook = async (req: Request, admin: SupabaseClient) => {
     await reconcile(admin, payment as PaymentRow);
   } catch (error) {
     console.error("Webhook reconcile failed", reference, error);
-    return json({ error: "Try again." }, 500); // Relworx will retry
+    return json({ error: "Try again." }, 500); // DPO will retry
   }
   return json({ received: true }, 200);
 };
@@ -549,7 +600,7 @@ Deno.serve(async (req: Request) => {
 
   const path = new URL(req.url).pathname.replace(/\/+$/, "");
   try {
-    if (path.endsWith("/webhook")) return await handleWebhook(req, admin);
+    if (path.endsWith("/dpo-callback")) return await handleWebhook(req, admin, dpo);
     return await handleApp(req, admin, origin);
   } catch (error) {
     console.error("payments function error", error);

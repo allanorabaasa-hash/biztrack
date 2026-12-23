@@ -2155,7 +2155,7 @@ const exportWorkspace = async () => {
   URL.revokeObjectURL(url);
 };
 // ---------------------------------------------------------------------------
-// Automatic mobile money payments (MTN / Airtel via Relworx).
+// Automatic mobile money payments (MTN / Airtel via DPO Pay).
 // The user enters their number, approves the prompt on their phone with
 // their PIN, and the plan unlocks as soon as the server confirms it.
 // ---------------------------------------------------------------------------

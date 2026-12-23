@@ -31,28 +31,32 @@ The app now uses a plan object in the browser code. The three plan choices are:
 
 Basic includes a one-time 7-day trial. Pro and Premium require a verified payment. A verified payment grants 30 days, extending an active paid period rather than discarding remaining time. Expired accounts retain read-only access to all workspace pages and can export all data.
 
-## Payments (automatic, via Relworx)
+## Payments (automatic, via DPO Pay)
 
 Users pay with MTN or Airtel Mobile Money. They enter their number, approve the prompt on their phone with their PIN, and the plan unlocks automatically. Prices live on the server in `supabase/functions/payments/index.ts` (Basic 5,000, Pro 7,500, Premium 12,000 UGX per 30 days).
 
 How it works:
 
-1. The app calls the `payments` function (`action: "create"`). The server records a pending payment and asks Relworx to send the PIN prompt.
-2. Relworx calls `payments/webhook` when the payment finishes. The signature is checked, then the result is re-checked with Relworx's status API before anything is granted.
-3. If the webhook is lost, the app's status checks (and the next login) ask Relworx directly, so a paid user is never left stuck.
-4. `biztrack_grant_payment` adds 30 days (on top of any time left) and is idempotent, so a repeated webhook never adds extra time.
+1. The app calls the `payments` function (`action: "create"`). The server records a pending payment, creates a DPO order (`createToken`) and asks DPO to push the PIN prompt to the phone (`ChargeTokenMobile`).
+2. The app checks the payment every few seconds. The server asks DPO for the real result (`verifyToken`) and only a paid result with the right amount and currency unlocks the plan.
+3. DPO may also call `payments/dpo-callback` when the payment finishes. It is optional and never trusted on its own: it only triggers the same `verifyToken` check.
+4. If the user closes the app, the next status check or login asks DPO directly, so a paid user is never left stuck.
+5. `biztrack_grant_payment` adds 30 days (on top of any time left) and is idempotent, so a repeated callback never adds extra time.
 
-Edge Function secrets (Supabase > Edge Functions > Secrets). In Relworx, set the request payment webhook to `https://bwnxektjplspuoltxors.supabase.co/functions/v1/payments/webhook`.
+Edge Function secrets (Supabase > Edge Functions > Secrets):
 
 | Name | Value |
 | --- | --- |
-| `RELWORX_API_KEY` | API key from Relworx > API Keys |
-| `RELWORX_ACCOUNT_NO` | Business account number (starts with `REL`) |
-| `RELWORX_WEBHOOK_KEY` | Webhook key from Relworx > Business Accounts > View > Settings |
+| `DPO_COMPANY_TOKEN` | Company Token from your DPO Pay account |
+| `DPO_SERVICE_TYPE` | Service Type ID of the service created in your DPO account |
+| `DPO_MNO_MTN` | Optional. Default `MTNmobileMoney` |
+| `DPO_MNO_AIRTEL` | Optional. Default `AirtelMobiquity_USSD` |
 
-Deploy `payments` with **JWT verification turned off** (Relworx cannot send a Supabase token; the function checks user tokens itself). Deploy `select-plan` with JWT verification on.
+If a charge fails with an unknown operator, ask DPO support for the exact MNO names for Uganda and set the two optional secrets.
 
-To add another provider later (Flutterwave, MTN or Airtel direct), implement the `PaymentProvider` interface in `payments/index.ts` and switch `PROVIDER`.
+Deploy `payments` with **JWT verification turned off** (DPO cannot send a Supabase token; the function checks user tokens itself). Deploy `select-plan` with JWT verification on.
+
+To add another provider later, implement the `PaymentProvider` interface in `payments/index.ts` and switch `PROVIDER`.
 
 ## Payment support
 
@@ -62,7 +66,7 @@ Recent payments (SQL Editor):
 select * from public.biztrack_recent_payments limit 20;
 ```
 
-If a customer paid but their plan did not unlock, find the payment in the Relworx dashboard first. Only when Relworx shows it as successful, grant it by its BizTrack reference:
+If a customer paid but their plan did not unlock, find the payment in the DPO Pay dashboard first. Only when DPO shows it as paid, grant it by its BizTrack reference:
 
 ```sql
 select public.biztrack_admin_grant('BT0123456789abcdef0123');
